@@ -1,0 +1,44 @@
+# video-watcher를 Windows·Mac·Linux에서 처음 설치하듯 깔고 테스트를 돌린다.
+# 모델(YAMNet, whisper)도 매번 새로 내려받아서, 처음 쓰는 사람과 같은 길을 지난다.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        python: ["3.12", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 처음 설치 (setup_env.py)
+        run: |
+          python video-watcher/scripts/setup_env.py --dev | tee setup.log
+          py=$(grep '^VW_PYTHON=' setup.log | tail -n 1 | cut -d= -f2-)
+          if command -v cygpath >/dev/null; then py=$(cygpath -u "$py"); fi
+          echo "VW_PYTHON=$py" >> "$GITHUB_ENV"
+
+      - name: 테스트
+        run: '"$VW_PYTHON" -m pytest video-watcher/tests -v -p no:cacheprovider'

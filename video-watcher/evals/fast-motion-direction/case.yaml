@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: fast-motion-direction
+expected_outcome: |
+  6초짜리 소리 없는 합성 영상. 흰 상자가 2.0~2.6초에 왼쪽에서 오른쪽으로 가고, 2.6~3.2초에 오른쪽에서 왼쪽으로 되돌아온다.
+  좋은 답은 왼쪽에서 오른쪽으로 갔다가 다시 되돌아왔다고 하고, 시각을 2초대로 말한다.
+  이 케이스가 보는 것: 0.6초짜리 왔다 갔다 움직임은 1-2초 간격 프레임으로는 움직임이 없거나 한 자리에 있는 것으로 보인다.
+context:
+  scaffold_script: place-files.sh

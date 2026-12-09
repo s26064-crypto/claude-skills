@@ -1,0 +1,5 @@
+av>=19.0,<20
+numpy>=2.0,<3
+pillow>=11.0,<14
+faster-whisper>=1.2.1,<2
+onnxruntime>=1.30,<2
