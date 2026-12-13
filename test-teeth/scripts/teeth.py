@@ -520,18 +520,21 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 def wait(proc: subprocess.Popen, timeout: float) -> int | None:
-    """The exit code, or None after `timeout` seconds. Waits in short steps:
-    on Windows one long wait cannot be interrupted, so Ctrl+C and the stop
-    signals would only be seen once the tests end by themselves."""
+    """The exit code, or None after `timeout` seconds. Polls in short sleeps
+    instead of calling proc.wait(timeout): on Windows one long wait cannot be
+    interrupted, and before Python 3.12 a Ctrl+C that lands inside
+    Popen.wait(timeout) can turn into a wait with no end (a negative timeout
+    reaches WaitForSingleObject as INFINITE), so Ctrl+C would only be seen
+    once the tests end by themselves."""
     deadline = time.perf_counter() + timeout
     while True:
+        code = proc.poll()
+        if code is not None:
+            return code
         left = deadline - time.perf_counter()
         if left <= 0:
             return None
-        try:
-            return proc.wait(timeout=min(left, 0.2))
-        except subprocess.TimeoutExpired:
-            pass
+        time.sleep(min(left, 0.05))
 
 
 def run_cmd(cmd: str, cwd: Path, timeout: float) -> tuple[str, float]:
