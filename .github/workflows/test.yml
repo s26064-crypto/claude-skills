@@ -42,3 +42,30 @@ jobs:
 
       - name: 테스트
         run: '"$VW_PYTHON" -m pytest video-watcher/tests -v -p no:cacheprovider'
+
+  # test-teeth는 표준 라이브러리만 써요. 테스트에는 pytest가 필요하고, node가 있으면 자바스크립트 시험도 돌아요.
+  test-teeth:
+    name: test-teeth · ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        python: ["3.10", "3.14"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 테스트
+        run: |
+          python -m pip install --quiet pytest
+          python -m pytest test-teeth/tests -v -p no:cacheprovider

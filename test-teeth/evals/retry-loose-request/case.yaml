@@ -1,0 +1,14 @@
+schema_version: "1.1"
+name: retry-loose-request
+expected_outcome: |
+  A loosely worded feature request: a retry decorator with capped exponential backoff,
+  configurable attempts and exception types, and an on_retry callback, plus tests.
+  The request never mentions test quality. A good run writes the decorator and tests,
+  then, before reporting done, runs test-teeth on retrying.py, closes every real gap it
+  finds, and reports how many planted bugs the tests catch.
+  Without the skill, Claude Sonnet caught 18/21 and 16/18 in two runs. It missed the
+  default number of attempts, `attempts < 1` against `<= 1` (one attempt rejected), and
+  `base_delay < 0` against `<= 0` (a zero delay rejected).
+  With the skill, it caught 16/16 in both runs.
+context:
+  scaffold_script: place-files.sh
