@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import tokenize
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -60,7 +61,7 @@ class Mutant:
     kind: str
     before: str        # the whole original line (stripped of its newline)
     after: str         # the whole mutated line
-    status: str = ""   # caught | survived | timeout | skipped
+    status: str = ""   # caught | survived | timeout | skipped | invalid (did not compile)
     seconds: float = 0.0
     reason: str = ""   # why it was skipped
 
@@ -137,6 +138,8 @@ REPLACEMENTS = [
     ("+= -> -=", r"\+=", "-=", None),
     ("-= -> +=", r"-=", "+=", None),
     ("drop not", r"\bnot\s+", "", {".py"}),
+    ("is -> is not", r"(?<=\s)is(?=\s+(?!not\b))", "is not", {".py"}),
+    ("in -> not in", r"(?<=\s)(?<!not\s)in(?=\s)", "not in", {".py"}),
     # not right after a name or bracket: a Rust macro `assert!(x)`, TypeScript `x!`
     ("drop !", r"(?<![\w)\]])!(?=[A-Za-z_(])", "", None),
 ]
@@ -147,7 +150,53 @@ JS_RETURN = re.compile(r"^(\s*return\s+)([^;]+?)(;?)\s*$")
 
 
 BOOL_KINDS = {"True->False", "False->True", "true->false", "false->true"}
+# What compilers and build tools print when the code does not build. A planted
+# bug that stops the build is no test result: the build fails whether or not
+# any test looks at that line, so it is reported apart and not counted.
+COMPILE_ERROR = re.compile(
+    r"\.java:\d+: (?:error|エラー|Fehler|错误|錯誤|erreur|errore|erro|오류|ошибка):"  # javac, any language
+    r"|COMPILATION ERROR|[Cc]ompilation failed"                  # maven, gradle, sbt
+    r"|Execution failed for task '[^']*:compile"               # gradle
+    r"|^e: \S.*\.kts?\b"                                        # kotlinc
+    r"|error TS\d{3,5}:"                                        # TypeScript
+    r"|\[build failed\]|\[setup failed\]"                       # go test
+    r"|could not compile `|error\[E\d{4}\]"                     # cargo
+    r"|error CS\d{4}:|: error C\d{4}:"                          # C#, MSVC
+    r"|\.(?:c|cc|cpp|cxx|h|hpp|m|mm|swift):\d+:\d+: (?:fatal )?error:"  # gcc, clang, swiftc
+    r"|\.dart:\d+:\d+: Error:"                                  # dart
+    r"|PHP Parse error:|Parse error: syntax error"               # php
+    r"|\.rb:\d+: syntax error"                                  # ruby
+    r"|SyntaxError: \S*\.[cm]?[jt]sx?: |Transform failed with \d+ error",  # babel, esbuild, vite
+    re.MULTILINE,
+)
+OUTPUT_LIMIT = 8 << 20  # bytes of test output read back to look for a compile error
+PLUS_KINDS = {"+ -> -", "+= -> -="}
+TEXT_OPERAND = re.compile(r"\s*[A-Za-z]{0,2}[\"'`]")  # "x", f"x", rb'x', `x`
+
+# A line that is one call and nothing else: `cart.add(item);`, `await save(x)`.
+# Removing it shows whether any test checks that the call happened.
+CALLEE = re.compile(r"(?:await\s+)?([A-Za-z_$][\w$]*(?:\s*(?:\.|->|::|\?\.)\s*[A-Za-z_$][\w$]*)*)\s*")
+NOT_A_CALL = {  # statements and declarations that look like `word(...)`
+    "if", "elif", "while", "for", "foreach", "switch", "catch", "except", "with", "match", "when",
+    "return", "throw", "raise", "assert", "yield", "del", "delete", "typeof", "sizeof", "not",
+    "def", "fn", "fun", "func", "function", "class", "new", "super", "this", "lambda", "defer",
+    "go", "using", "lock", "synchronized", "unless", "until", "elsif", "puts", "print",
+}
+# output and logging change no result: `print(x)`, `logger.info(x)`, `sys.stdout.write(x)`
+NOISE_LAST = {"print", "println", "printf", "fprintf", "eprintln", "puts", "log", "debug", "info",
+              "warn", "warning", "trace", "verbose"}
+NOISE_ANY = {"console", "logger", "logging", "stdout", "stderr"}
+# the line before is a control header with no brace: this call is its whole body
+BRACELESS = re.compile(r"^\s*(?:\}\s*)?(?:(?:else\s+)?if\b.*\)|else|for\b.*\)|foreach\b.*\)|while\b.*\)|do)\s*$")
+CASE_LABEL = re.compile(r"^\s*(?:case\b.*|default\s*):$")
+# the next line goes on with this one: `.push(x)`, `?.save()`, `+ 1`
+CONTINUED = re.compile(r"^\s*(?:\?\.|&\.|\.(?!\.)|[+\-*/%&|^?:=<>]|and\b|or\b)")
+SEMICOLON_LANGS = {".java", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cs", ".rs", ".php", ".dart"}
+# a line after one of these endings continues an expression, it is no statement of its own
+CONTINUES = re.compile(r"(?:[(\[,=+\-*/%&|^<>?.\\]|\b(?:and|or|not|in|is))\s*$")
 TESTED = {"caught", "survived", "timeout"}
+MARK = {"survived": "SURVIVED", "caught": "caught", "timeout": "caught (timeout)",
+        "invalid": "did not compile"}
 
 # exit codes of `run`
 EXIT_ALL_CAUGHT = 0   # every planted bug was caught
@@ -179,8 +228,65 @@ def _match_paren(masked: str, open_idx: int) -> int:
     return -1
 
 
-def mutants_for_line(line: str, ext: str) -> list[tuple[str, str]]:
-    """All single mutations of one source line, strongest first."""
+def _plus_on_string(masked: str, start: int, end: int, kind: str) -> bool:
+    """True when the `+` or `+=` at masked[start:end] joins text: `"Fee: " + x`.
+    In a typed language that bug does not compile; in Python or JavaScript any
+    test that merely runs the line fails on it. Either way it tests nothing."""
+    if TEXT_OPERAND.match(masked, end):
+        return True
+    return kind == "+ -> -" and masked[:start].rstrip().endswith(('"', "'", "`"))
+
+
+def _starts_statement(prev: str, ext: str) -> bool:
+    """False when the line before leaves an expression open (`total = max(`,
+    `a +`, a trailing comma or backslash), so this line is only part of it."""
+    prev = mask_line(prev, ext).rstrip()
+    if not prev:
+        return True
+    if prev.endswith(":"):  # a Python block or a `case x:` label, not a ternary or object key
+        return ext == ".py" or bool(CASE_LABEL.match(prev))
+    return not CONTINUES.search(prev) and not BRACELESS.match(prev)
+
+
+def _remove_call(line: str, masked: str, ext: str, prev: str, nxt: str) -> str | None:
+    """The line with its single call statement taken out, or None when the line
+    is not one call, uses the value, only logs, or continues an expression."""
+    body = masked.strip()
+    if ext in SEMICOLON_LANGS:
+        if not body.endswith(");"):
+            return None
+        body = body[:-1]
+    else:
+        body = body[:-1] if body.endswith(";") else body
+        if not body.endswith(")"):
+            return None
+    m = CALLEE.match(body)
+    if not m or m.end() >= len(body) or body[m.end()] != "(":
+        return None
+    names = [n.strip() for n in re.split(r"\.|->|::|\?\.", m.group(1))]
+    if len(names) == 1 and names[0] in NOT_A_CALL:
+        return None
+    if names[-1].lower() in NOISE_LAST or any(n.lower() in NOISE_ANY for n in names):
+        return None
+    depth = 0
+    for ch in body[m.end():]:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch in "=;" and depth == 0:
+            return None  # an assignment after a call `f(x).y = 1`, or a second statement
+    if depth != 0 or not _starts_statement(prev, ext) or CONTINUED.match(mask_line(nxt, ext)):
+        return None
+    indent = line[:len(line) - len(line.lstrip())]
+    return indent + "pass" if ext == ".py" else indent
+
+
+def mutants_for_line(line: str, ext: str, prev: str = "", nxt: str = "") -> list[tuple[str, str]]:
+    """All single mutations of one source line, strongest first. `prev` and `nxt`
+    are the code lines around it, to tell a statement from part of an expression."""
     if not line.strip() or SKIP_LINE.match(line):
         return []
     if "__name__" in line and "__main__" in line:
@@ -208,9 +314,14 @@ def mutants_for_line(line: str, ext: str) -> list[tuple[str, str]]:
             continue
         if ext == ".py" and kind in {"&&->||", "||->&&", "true->false", "false->true", "drop !"}:
             continue
+        if kind == "in -> not in" and re.search(r"\bfor\b", masked):
+            continue  # `for x not in xs` is no Python
         for m in re.finditer(pattern, masked):
             if kind in BOOL_KINDS and _is_keyword_arg(masked, m.start()):
                 continue
+            if kind in PLUS_KINDS and any(_plus_on_string(masked, p.start(), p.end(), kind)
+                                          for p in re.finditer(pattern, masked)):
+                break
             found.append((kind, _sub_at(line, m.start(), m.end(), new)))
             break  # one per operator kind per line
 
@@ -225,7 +336,12 @@ def mutants_for_line(line: str, ext: str) -> list[tuple[str, str]]:
         if m and line[m.start(2):m.end(2)].strip() not in {"null", "undefined", "true", "false"}:
             found.append(("return null", line[:m.start(2)] + "null" + line[m.end(2):]))
 
-    # 4. numbers: n -> n + 1 (0 -> 1, 1 -> 0)
+    # 4. a call on its own line, taken out
+    removed = _remove_call(line, masked, ext, prev, nxt)
+    if removed is not None:
+        found.append(("remove call", removed))
+
+    # 5. numbers: n -> n + 1 (0 -> 1, 1 -> 0)
     for m in NUMBER.finditer(masked):
         value = int(line[m.start():m.end()])
         new = "0" if value == 1 else str(value + 1)
@@ -484,7 +600,11 @@ def collect(root: Path, targets: dict[str, set[int] | None], per_line: int, limi
         for no in code_lines(text, ext):
             if wanted is not None and no not in wanted:
                 continue
-            for kind, new_line in mutants_for_line(lines[no - 1], ext)[:per_line]:
+            def code(i: int) -> bool:
+                return bool(mask_line(lines[i], ext).strip()) and not lines[i].lstrip().startswith(("/*", "*"))
+            prev = next((lines[i] for i in range(no - 2, -1, -1) if code(i)), "")
+            nxt = next((lines[i] for i in range(no, len(lines)) if code(i)), "")
+            for kind, new_line in mutants_for_line(lines[no - 1], ext, prev, nxt)[:per_line]:
                 out.append(Mutant(rel.replace("\\", "/"), no, kind, lines[no - 1], new_line))
     if limit and len(out) > limit:
         step = len(out) / limit
@@ -537,15 +657,20 @@ def wait(proc: subprocess.Popen, timeout: float) -> int | None:
         time.sleep(min(left, 0.05))
 
 
-def run_cmd(cmd: str, cwd: Path, timeout: float) -> tuple[str, float]:
+def run_cmd(cmd: str, cwd: Path, timeout: float, source: str | None = None,
+            probe: dict | None = None) -> tuple[str, float]:
+    """Run the tests once: survived (passed), caught (failed), timeout, or invalid
+    when they failed because the build broke and `source` is named in the errors.
+    `probe` gets "build_error": whether the output shows build errors at all."""
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPYCACHEPREFIX"] = tempfile.mkdtemp(prefix="teeth-pyc-")
     kw = {"start_new_session": True} if os.name != "nt" else {}
     start = time.perf_counter()
+    log = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen(cmd, cwd=cwd, shell=True, env=env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **kw)
+        proc = subprocess.Popen(cmd, cwd=cwd, shell=True, env=env, stdout=log,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kw)
         try:
             code = wait(proc, timeout)
         except BaseException:
@@ -557,10 +682,43 @@ def run_cmd(cmd: str, cwd: Path, timeout: float) -> tuple[str, float]:
         if code is None:
             kill_tree(proc)
             proc.wait()
+        seconds = time.perf_counter() - start
+        status = "timeout" if code is None else "survived" if code == 0 else "caught"
+        if probe is not None or (status == "caught" and source):
+            output = read_output(log)
+            if probe is not None:
+                probe["build_error"] = bool(COMPILE_ERROR.search(output))
+            if status == "caught" and source and build_failed(output, source):
+                status = "invalid"
     finally:
+        log.close()
         shutil.rmtree(env["PYTHONPYCACHEPREFIX"], ignore_errors=True)
-    status = "timeout" if code is None else "survived" if code == 0 else "caught"
-    return status, time.perf_counter() - start
+    return status, seconds
+
+
+def build_failed(output: str, source: str) -> bool:
+    """True when the output shows a compiler or build error and names the file."""
+    return bool(COMPILE_ERROR.search(output)) and Path(source).name in output
+
+
+def read_output(log) -> str:
+    size = log.seek(0, os.SEEK_END)
+    log.seek(0)
+    data = log.read(OUTPUT_LIMIT)
+    if size > OUTPUT_LIMIT:  # a build error is near the start, a summary near the end
+        log.seek(size - OUTPUT_LIMIT // 2)
+        data = data[:OUTPUT_LIMIT // 2] + b"\n" + log.read()
+    return data.decode("utf-8", errors="replace")
+
+
+def parses(text: str, name: str) -> bool:
+    try:
+        with warnings.catch_warnings():  # 3.12+ warns about every "\d" on each compile
+            warnings.simplefilter("ignore")
+            compile(text.removeprefix("\ufeff"), name, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError, UnicodeError, RecursionError, MemoryError):
+        return False
+    return True
 
 
 def stop_on_signals() -> dict:
@@ -722,6 +880,7 @@ def report(mutants: list[Mutant], cmd: str, baseline: float, as_json: Path | Non
     caught = [m for m in tested if m.status in {"caught", "timeout"}]
     survived = [m for m in tested if m.status == "survived"]
     skipped = [m for m in mutants if m.status == "skipped"]
+    invalid = [m for m in mutants if m.status == "invalid"]
     files = len({m.path for m in tested})
     lines = len({(m.path, m.line) for m in tested})
     score = round(100 * len(caught) / len(tested)) if tested else None
@@ -734,14 +893,16 @@ def report(mutants: list[Mutant], cmd: str, baseline: float, as_json: Path | Non
     if skipped:
         why = dict.fromkeys(f"{m.path}: {m.reason}" for m in skipped)
         print(f"skipped {len(skipped)}, not counted ({'; '.join(why)})")
+    if invalid:
+        print(f"didn't compile {len(invalid)}, not counted")
     if survived:
         print("\nSURVIVED - the tests still pass with these bugs planted:")
         for m in survived:
             print(f"  {m.short()}  [{m.kind}]")
             print(f"      - {m.before.strip()}")
-            print(f"      + {m.after.strip()}")
+            print(f"      + {shown_after(m)}")
     elif not tested and not stopped:
-        print("No bug was planted, so this run says nothing about the tests.")
+        print("No planted bug could be tested, so this run says nothing about the tests.")
     elif not stopped:
         print("Every planted bug was caught. These tests have teeth.")
     if as_json:
@@ -753,6 +914,10 @@ def report(mutants: list[Mutant], cmd: str, baseline: float, as_json: Path | Non
     if not tested:
         return EXIT_NOTHING
     return EXIT_SURVIVED if survived else EXIT_ALL_CAUGHT
+
+
+def shown_after(m: Mutant) -> str:
+    return "(removed)" if m.kind == "remove call" else m.after.strip()
 
 
 def put_back(journal: Journal, m: Mutant | None) -> str:
@@ -798,13 +963,15 @@ def run_mutants(args, root: Path, cwd: Path, journal: Journal, mutants: list[Mut
                 snapshot: dict[str, bytes]) -> int:
     print(f"test-teeth: baseline run of `{args.cmd}` ...", flush=True)
     try:
-        status, baseline = run_cmd(args.cmd, cwd, timeout=args.baseline_timeout)
+        probe: dict = {}
+        status, baseline = run_cmd(args.cmd, cwd, timeout=args.baseline_timeout, probe=probe)
     except KeyboardInterrupt:
         print("\ntest-teeth: stopped during the baseline run, before any bug was planted.")
         return EXIT_STOPPED
     if status != "survived":
         print(f"test-teeth: the test command must pass before planting bugs "
-              f"({'timed out' if status == 'timeout' else 'it failed'}). Fix the tests first.")
+              f"({ {'timeout': 'timed out', 'invalid': 'it did not compile'}.get(status, 'it failed') }). "
+              f"Fix the tests first.")
         return EXIT_TESTS_FAIL
     timeout = args.timeout or max(10.0, baseline * 3 + 5)
     print(f"test-teeth: {len(mutants)} mutants, ~{len(mutants) * baseline:.0f}s "
@@ -813,7 +980,12 @@ def run_mutants(args, root: Path, cwd: Path, journal: Journal, mutants: list[Mut
     interrupted = False
     planted: Mutant | None = None
     left_alone: list[str] = []
+    # output that shows build errors when nothing is broken can't tell a broken build
+    read_builds = not probe.get("build_error")
     try:
+        # a Python file this Python cannot parse (newer syntax) says nothing about its mutants
+        judge_syntax = {rel: rel.endswith(".py") and parses(data.decode("utf-8", errors="surrogateescape"), rel)
+                        for rel, data in snapshot.items()}
         for i, m in enumerate(mutants, 1):
             path = root / m.path
             original = snapshot[m.path]
@@ -826,18 +998,20 @@ def run_mutants(args, root: Path, cwd: Path, journal: Journal, mutants: list[Mut
                     m.reason = f"line {m.line} changed before the run"
             if text is None:
                 m.status = "skipped"
+            elif judge_syntax[m.path] and not parses(text, m.path):
+                m.status = "invalid"
             else:
                 mutated = text.encode("utf-8", errors="surrogateescape")
                 journal.save(m.path, original, mutated)
                 planted = m
                 try:
                     write_source(path, mutated)
-                    m.status, m.seconds = run_cmd(args.cmd, cwd, timeout)
+                    source = m.path if read_builds and not judge_syntax[m.path] else None
+                    m.status, m.seconds = run_cmd(args.cmd, cwd, timeout, source=source)
                 finally:
                     left_alone.append(put_back(journal, planted))
                     planted = None
-            mark = {"survived": "SURVIVED", "caught": "caught", "timeout": "caught (timeout)",
-                    "skipped": f"skipped: {m.reason}"}[m.status]
+            mark = f"skipped: {m.reason}" if m.status == "skipped" else MARK[m.status]
             print(f"  [{i}/{len(mutants)}] {m.short():<28} {m.kind:<16} {mark}", flush=True)
     except KeyboardInterrupt:
         interrupted = True
@@ -857,7 +1031,7 @@ def cmd_list(args) -> int:
     root = find_root(cwd)
     mutants = collect(root, build_targets(args, root, cwd), args.per_line, args.max)
     for m in mutants:
-        print(f"{m.short():<28} {m.kind:<16} {m.before.strip()}  ->  {m.after.strip()}")
+        print(f"{m.short():<28} {m.kind:<16} {m.before.strip()}  ->  {shown_after(m)}")
     print(f"{len(mutants)} mutants")
     return 0
 

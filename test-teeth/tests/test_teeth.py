@@ -77,7 +77,8 @@ def test_keyword_argument_switches_are_not_flipped():
     # flush=True, check=False ... change logging or error modes, not results;
     # flipping them floods the report with bugs nobody would write a test for
     assert kinds("    print(x, flush=True)", ".py") == {}
-    assert kinds("    run(cmd, check=False, text=True)", ".py") == {}
+    found = kinds("    run(cmd, check=False, text=True)", ".py")
+    assert not {"True->False", "False->True"} & set(found), found
     assert kinds("    return True", ".py")["True->False"] == "    return False"
     assert kinds("    done = False", ".py")["False->True"] == "    done = True"
     assert kinds("    if x == True:", ".py")["True->False"] == "    if x == False:"
@@ -493,7 +494,7 @@ def fake_tests(monkeypatch, *results):
     result is called instead, e.g. to raise KeyboardInterrupt."""
     calls = iter(results)
 
-    def run(cmd, cwd, timeout):
+    def run(cmd, cwd, timeout, **_):
         r = next(calls)
         return r() if callable(r) else (r, 0.1)
     monkeypatch.setattr(teeth, "run_cmd", run)
@@ -624,3 +625,282 @@ def test_an_ignored_stop_signal_stays_ignored():
         teeth.restore_signals(old)
     finally:
         signal.signal(signal.SIGTERM, outer)
+
+
+# ------------------------------------------- bugs that don't compile, calls nobody checks
+
+def test_string_concatenation_is_not_turned_into_subtraction():
+    # `"Fee: " - x` does not compile in Java, C#, Kotlin, Go, Rust or TypeScript,
+    # and in Python or JavaScript any test that merely runs the line fails on
+    # it, so the result says nothing about the tests
+    assert "+ -> -" not in kinds('        return "Fee: " + fee + " won";', ".java")
+    assert "+ -> -" not in kinds("    label = f'{n} items' + suffix", ".py")
+    assert "+ -> -" not in kinds("  const s = name + `!`;", ".ts")
+    assert "+= -> -=" not in kinds('        label += " won";', ".java")
+    assert kinds("    return price + tax", ".py")["+ -> -"] == "    return price - tax"
+    assert kinds("        total += price;", ".java")["+= -> -="] == "        total -= price;"
+
+
+def test_a_call_on_its_own_line_is_removed():
+    # the side effect nobody checks: the item is never added, the order never saved
+    assert kinds("        cart.add(price);", ".java")["remove call"] == "        "
+    assert kinds("        self.items.append(item)", ".py")["remove call"] == "        pass"
+    assert kinds("  await repo.save(user);", ".ts")["remove call"] == "  "
+    assert kinds("    std::sort(v.begin(), v.end());", ".cpp")["remove call"] == "    "
+    assert kinds("    $this->notify($order);", ".php")["remove call"] == "    "
+    assert kinds("\twg.Wait()", ".go")["remove call"] == "\t"
+    assert kinds("    items.sort(key=len)", ".py")["remove call"] == "    pass"
+
+
+@pytest.mark.parametrize("line, ext", [
+    ("    total = add(a, b)", ".py"),            # the value is used: other mutants cover it
+    ("    return add(a, b)", ".py"),
+    ("    x := f(y)", ".go"),
+    ("    print(total)", ".py"),                 # output and logging change no result
+    ("    logger.info('saved %s', x)", ".py"),
+    ("  console.log(x);", ".js"),
+    ('        System.out.println("x");', ".java"),
+    ("\tfmt.Println(x)", ".go"),
+    ('    println!("{}", x);', ".rs"),            # a macro, not a call
+    ("        super().__init__(name)", ".py"),   # the object would not be set up at all
+    ("    super(name);", ".java"),
+    ("  if (ready(x)) {", ".js"),
+    ("    items.add(price,", ".java"),            # the call goes on to the next line
+    ("    List<String> names(int n);", ".java"),  # a declaration, not a call
+    ("        cart.add(price)", ".java"),         # no `;`: part of a longer expression
+    ("    defer f.Close()", ".go"),
+])
+def test_calls_whose_removal_says_nothing_are_kept(line, ext):
+    assert "remove call" not in kinds(line, ext)
+
+
+def test_a_call_inside_a_longer_expression_is_kept():
+    def removed(prev):
+        return "remove call" in dict(teeth.mutants_for_line("        price(x)", ".py", prev=prev))
+    assert not removed("    total = max(")
+    assert not removed("    return a +")
+    assert removed("    if ok:")
+    assert removed("        log.append(1)")
+
+
+def test_python_membership_and_identity_are_flipped():
+    assert kinds("    if item in seen:", ".py")["in -> not in"] == "    if item not in seen:"
+    assert kinds("    return value is None", ".py")["is -> is not"] == "    return value is not None"
+    assert "in -> not in" not in kinds("    for item in items:", ".py")
+    assert "in -> not in" not in kinds("    return [a for a in b if a in c]", ".py")
+    assert "is -> is not" not in kinds("    if a is not b:", ".py")
+    assert kinds("    if a not in b:", ".py")["drop not"] == "    if a in b:"
+
+
+def test_an_untested_side_effect_shows_up_as_a_removed_call(repo):
+    (repo / "calc.py").write_text("def remember(seen, x):\n    seen.append(x)\n")
+    (repo / "test_calc.py").write_text("from calc import remember\n\n\ndef test_remember():\n    remember([], 1)\n")
+    code, out = teeth_run(repo, "run", "--cmd", f"{PY} -m pytest -q", "--files", "calc.py")
+    assert code == 1, out
+    assert "calc.py:2  [remove call]" in out and "+ (removed)" in out, out
+
+
+FAKE_JAVAC = (  # fails the build the way javac does when the String + becomes -
+    "import pathlib, sys\n"
+    "if 'first - last' in pathlib.Path('Greeter.java').read_text():\n"
+    "    print(\"Greeter.java:3: error: bad operand types for binary operator '-'\")\n"
+    "    print('1 error')\n"
+    "    sys.exit(1)\n"
+)
+
+
+def greeter_repo(tmp_path):
+    git(tmp_path, "init", "-q")
+    (tmp_path / "Greeter.java").write_text(
+        "class Greeter {\n    static String full(String first, String last) {\n"
+        "        return first + last;\n    }\n    static boolean polite = true;\n}\n")
+    (tmp_path / "build.py").write_text(FAKE_JAVAC)
+    return tmp_path
+
+
+def test_a_bug_that_does_not_compile_is_not_counted_as_caught(tmp_path):
+    repo = greeter_repo(tmp_path)
+    code, out = teeth_run(repo, "run", "--cmd", f"{PY} build.py", "--files", "Greeter.java", "--json", "r.json")
+    assert code == 1, out
+    assert "did not compile" in out and "didn't compile 1, not counted" in out, out
+    assert "caught 0 · survived 1 · score 0%" in out, out
+    survivors = out.split("SURVIVED -")[1]
+    assert "true->false" in survivors and "+ -> -" not in survivors
+    statuses = {m["kind"]: m["status"] for m in json.loads((repo / "r.json").read_text(encoding="utf-8"))["mutants"]}
+    assert statuses == {"+ -> -": "invalid", "true->false": "survived"}
+
+
+def test_when_no_bug_compiles_the_run_has_no_score(tmp_path):
+    repo = greeter_repo(tmp_path)
+    code, out = teeth_run(repo, "run", "--cmd", f"{PY} build.py", "--files", "Greeter.java", "--per-line", "1",
+                          "--max", "1")
+    assert code == 3, out
+    assert "no score" in out and "Every planted bug was caught" not in out, out
+
+
+def test_a_python_mutant_that_does_not_parse_is_never_run(repo, monkeypatch, capsys):
+    def broken(line, ext, prev="", nxt=""):
+        return [("broken", "    return age >= )")] if "age >=" in line else []
+    monkeypatch.setattr(teeth, "mutants_for_line", broken)
+    fake_tests(monkeypatch, "survived")  # baseline only: running the mutant would end the iterator
+    code = run_in_process(repo, monkeypatch)
+    out = capsys.readouterr().out
+    assert code == 3, out
+    assert "didn't compile 1, not counted" in out, out
+
+
+def test_python_that_this_python_cannot_parse_is_still_run(repo):
+    # code written for a newer Python than the one running teeth: the original
+    # does not parse here either, so a mutant failing to parse proves nothing
+    (repo / "calc.py").write_text("def f(a):\n    return a > 1\n\nnot python at all\n")
+    code, out = teeth_run(repo, "run", "--cmd", f'{PY} -c "pass"', "--files", "calc.py")
+    assert code == 1 and "didn't compile" not in out, out
+
+
+@pytest.mark.skipif(shutil.which("javac") is None, reason="javac is not installed")
+def test_real_javac_errors_are_recognised(tmp_path):
+    git(tmp_path, "init", "-q")
+    (tmp_path / "Greeter.java").write_text(
+        "class Greeter {\n    static String full(String first, String last) {\n"
+        "        return first + last;\n    }\n}\n")
+    (tmp_path / "Main.java").write_text(
+        "class Main {\n    public static void main(String[] a) {\n"
+        "        if (!Greeter.full(\"a\", \"b\").equals(\"ab\")) System.exit(1);\n    }\n}\n")
+    code, out = teeth_run(tmp_path, "run", "--cmd", "javac -d out Greeter.java Main.java && java -cp out Main",
+                          "--files", "Greeter.java")
+    assert code == 3 and "didn't compile 1, not counted" in out, out
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="go is not installed")
+def test_real_go_build_errors_are_recognised(tmp_path):
+    git(tmp_path, "init", "-q")
+    (tmp_path / "go.mod").write_text("module demo\n\ngo 1.20\n")
+    (tmp_path / "calc.go").write_text(
+        "package demo\n\nvar used []int\n\nfunc record(n int) {\n\tused = append(used, n)\n}\n\n"
+        "func Run(n int) {\n\tx := n\n\trecord(x)\n}\n")
+    (tmp_path / "calc_test.go").write_text(
+        'package demo\n\nimport "testing"\n\nfunc TestRun(t *testing.T) { Run(1) }\n')
+    code, out = teeth_run(tmp_path, "run", "--cmd", "go test ./...", "--files", "calc.go")
+    # removing `record(x)` leaves x unused, which Go refuses to build
+    assert "calc.go:11  remove call" not in out.split("SURVIVED -")[-1], out
+    assert "didn't compile 1, not counted" in out, out
+
+
+# ------------------------------------------------------------- after review
+
+def removal(line, ext, prev="", nxt=""):
+    return "remove call" in dict(teeth.mutants_for_line(line, ext, prev, nxt))
+
+
+def test_a_call_that_is_the_whole_body_of_a_braceless_if_is_kept():
+    # with the line gone, the NEXT statement would become the body
+    for header in ("  if (coupon)", "  } else", "  else", "  for (const x of xs)", "  while (i < n)", "  do"):
+        assert not removal("    cart.discount(coupon);", ".js", prev=header), header
+    assert removal("    cart.discount(coupon);", ".js", prev="  if (coupon) {")
+    assert removal("    cart.discount(coupon);", ".java", prev="    case 1:")
+
+
+def test_a_call_that_the_next_line_continues_is_kept():
+    assert not removal("  record(out)", ".js", prev="  let out = xs.slice()", nxt="    .push('x')")
+    assert not removal("  record(out)", ".ts", nxt="    ?.push('x')")
+    assert not removal("  record(out)", ".kt", nxt="    + 1")
+    assert removal("  record(out)", ".js", nxt="  next(out)")
+
+
+def test_a_call_after_an_open_ternary_or_object_key_is_kept():
+    assert not removal("    second(b);", ".js", prev="  const v = cond ? first(a) :")
+    assert not removal("    compute()", ".js", prev="    a:")
+
+
+def test_calls_on_this_and_self_are_removed_but_output_is_not():
+    assert kinds("        this.items.add(x);", ".java")["remove call"] == "        "
+    assert kinds("    super.onCreate(state);", ".java")["remove call"] == "    "
+    assert kinds("        self.out.append(x)", ".py")["remove call"] == "        pass"
+    assert "remove call" not in kinds("    sys.stdout.write(x)", ".py")
+    assert "remove call" not in kinds("        self.logger.info('x')", ".py")
+
+
+def test_two_statements_on_one_line_are_not_removed_together():
+    assert "remove call" not in kinds("    foo(); bar();", ".js")
+
+
+def test_no_plus_on_a_line_that_joins_text_is_flipped():
+    assert "+ -> -" not in kinds('    label = "Total: " + name + suffix', ".py")
+
+
+def test_build_errors_need_the_mutated_file_in_the_output():
+    assert teeth.build_failed("Greeter.java:3: error: bad operand types", "src/Greeter.java")
+    assert teeth.build_failed("Greeter.java:3: エラー: 不適合な型", "Greeter.java")
+    assert teeth.build_failed("Greeter.java:3: Fehler: inkompatible Typen", "Greeter.java")
+    assert teeth.build_failed("SyntaxError: /app/src/price.js: Unexpected token (3:9)", "src/price.js")
+    assert not teeth.build_failed("Other.java:3: error: bad operand types", "Greeter.java")
+    assert not teeth.build_failed("AssertionError in Greeter.java line 3", "Greeter.java")
+
+
+def test_build_error_text_in_every_run_does_not_hide_catches(tmp_path):
+    repo = greeter_repo(tmp_path)
+    (repo / "build.py").write_text(
+        "import pathlib, sys\n"
+        "print('Greeter.java:1: error: (just a warning the build prints every time)')\n"
+        "sys.exit(1 if 'polite = false' in pathlib.Path('Greeter.java').read_text() else 0)\n")
+    code, out = teeth_run(repo, "run", "--cmd", f"{PY} build.py", "--files", "Greeter.java")
+    assert "true->false      caught" in out and "didn't compile" not in out, out
+
+
+def test_a_python_catch_is_never_called_a_build_error(repo):
+    # pytest prints the failing test's source, which may hold such text
+    cmd = (f'{PY} -c "import pathlib,sys;print(\'Greeter.java:3: error: bad operand types, see calc.py\');'
+           f"sys.exit('age > 18' in pathlib.Path('calc.py').read_text())\"")
+    code, out = teeth_run(repo, "run", "--cmd", cmd, "--files", "calc.py")
+    assert "boundary >=      caught" in out and "didn't compile" not in out, out
+
+
+def test_the_parse_check_is_quiet_and_reads_a_bom():
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert teeth.parses('x = "\\d"\n', "a.py")
+    assert teeth.parses("\ufeffx = 1\n", "a.py")
+
+
+def test_a_chained_call_is_removed_but_an_assignment_after_a_call_is_not():
+    # found by running test-teeth on itself
+    assert kinds("        builder.add(x).add(y);", ".java")["remove call"] == "        "
+    assert "remove call" not in kinds("        f(x).y = 1;", ".java")
+
+
+def collected(tmp_path, name, text):
+    (tmp_path / name).write_text(text)
+    return {(m.line, m.kind) for m in teeth.collect(tmp_path, {name: None}, per_line=9, limit=0)}
+
+
+def test_the_lines_around_a_call_are_read_from_the_file(tmp_path):
+    # a block comment is skipped when looking back; a braceless header right before is seen
+    found = collected(tmp_path, "A.java", "class A {\n    void f() {\n        /* save it */\n"
+                                          "        repo.save(x);\n        if (ok)\n            repo.flush(x);\n"
+                                          "        done();\n    }\n}\n")
+    assert (4, "remove call") in found
+    assert (6, "remove call") not in found
+    assert (7, "remove call") in found
+
+
+def test_a_plain_test_failure_in_a_compiled_language_counts_as_caught(tmp_path):
+    repo = greeter_repo(tmp_path)
+    (repo / "build.py").write_text(
+        "import pathlib, sys\n"
+        "if 'polite = false' in pathlib.Path('Greeter.java').read_text():\n"
+        "    print('FAIL GreeterTest.polite: expected true (Greeter.java:5)')\n"
+        "    sys.exit(1)\n")
+    code, out = teeth_run(repo, "run", "--cmd", f"{PY} build.py", "--files", "Greeter.java", "--json", "r.json")
+    assert "true->false      caught" in out and "didn't compile" not in out, out
+    mutants = json.loads((repo / "r.json").read_text(encoding="utf-8"))["mutants"]
+    assert all(0 <= m["seconds"] < 60 for m in mutants), mutants
+
+
+def test_a_very_long_output_is_read_at_both_ends_and_no_more():
+    import tempfile as tf
+    with tf.TemporaryFile() as log:
+        log.write(b"build start\n" + b"x" * (3 * teeth.OUTPUT_LIMIT) + b"\nGreeter.java:3: error: at the end\n")
+        out = teeth.read_output(log)
+    assert out.startswith("build start") and "error: at the end" in out
+    assert len(out) <= teeth.OUTPUT_LIMIT + 1
